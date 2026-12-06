@@ -618,28 +618,59 @@ class CodeGraphStore:
     def migrate_from_pickle(pickle_path: str, db_path: str) -> None:
         """Migrate chunks from legacy pickle format to SQLite.
 
+        Requires a valid HMAC sidecar verified via ``awgraph.graph._verify_pickle_hmac``
+        and restricts unpickling to ``CodeChunk``/``ChunkType`` data structures.
+
         Args:
             pickle_path: Path to pickle file with chunks dict
             db_path: Path to new SQLite database
         """
         import pickle
 
+        from awgraph.graph import _verify_pickle_hmac
+
         pickle_file = Path(pickle_path)
         if not pickle_file.exists():
             logger.warning(f"Pickle file not found: {pickle_path}")
             return
 
-        try:
-            with open(pickle_file, "rb") as f:
-                chunks_dict = pickle.load(f)
-        except Exception as e:
-            logger.error(f"Failed to load pickle: {e}")
-            return
+        if not _verify_pickle_hmac(str(pickle_file)):
+            raise ValueError(
+                f"Refusing to migrate unverified or tampered pickle: {pickle_path}"
+            )
+
+        _ALLOWED_GLOBALS = {
+            ("awgraph.graph", "CodeChunk"),
+            ("awgraph.graph", "ChunkType"),
+            ("builtins", "set"),
+            ("builtins", "frozenset"),
+            ("builtins", "slice"),
+            ("collections", "OrderedDict"),
+            ("collections", "defaultdict"),
+            ("_codecs", "encode"),
+        }
+
+        class _RestrictedChunkUnpickler(pickle.Unpickler):
+            def find_class(self, module: str, name: str):
+                if (module, name) not in _ALLOWED_GLOBALS:
+                    raise pickle.UnpicklingError(
+                        f"Disallowed pickle global during migration: {module}.{name}"
+                    )
+                return super().find_class(module, name)
+
+        with open(pickle_file, "rb") as f:
+            chunks_dict = _RestrictedChunkUnpickler(f).load()
+
+        if not isinstance(chunks_dict, dict):
+            raise ValueError("Migrated pickle payload must be a dict of chunks")
 
         store = CodeGraphStore(db_path)
-        chunks = list(chunks_dict.values())
-        store.bulk_put(chunks)
-        logger.info(f"Migrated {len(chunks)} chunks from pickle to SQLite")
+        try:
+            chunks = list(chunks_dict.values())
+            store.bulk_put(chunks)
+            logger.info(f"Migrated {len(chunks)} chunks from pickle to SQLite")
+        finally:
+            store.close()
 
     def close(self) -> None:
         """Close database connection."""
