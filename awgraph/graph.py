@@ -625,29 +625,98 @@ def _finalize_stable_ids(cg: "CodeGraph") -> Dict[str, str]:
 # PICKLE HMAC INTEGRITY HELPERS
 # ============================================================================
 
-def _pickle_hmac_key() -> bytes:
-    """Get the HMAC key for pickle integrity validation."""
-    secret = os.environ.get("AITHER_INTERNAL_SECRET", "")
-    if not secret:
-        logger.warning(
-            "AITHER_INTERNAL_SECRET not set — using default pickle HMAC key. "
-            "Set this env var in production!"
+def _hmac_key_file() -> str:
+    """Return path to the per-host 0600 pickle HMAC key file."""
+    explicit = os.environ.get("AWGRAPH_HMAC_KEY_FILE", "").strip()
+    if explicit:
+        return explicit
+    # When AWGRAPH_CACHE_DIR is explicitly configured (e.g. isolated runs/tests),
+    # scope the key file alongside it so runs do not share/pollute global state.
+    if os.environ.get("AWGRAPH_CACHE_DIR"):
+        return os.path.join(_cache_root(), ".pickle_hmac_key")
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    else:
+        base = os.environ.get("XDG_STATE_HOME") or os.path.join(
+            os.path.expanduser("~"), ".local", "state"
         )
-        secret = "aither-pickle-hmac-default"
-    return secret.encode()
+    return os.path.join(base, "awgraph", "pickle_hmac.key")
 
 
-def _compute_file_hmac(filepath: str) -> str:
+def _pickle_hmac_key(*, create: bool = False) -> bytes:
+    """Get the HMAC key for pickle integrity validation.
+
+    Requires explicit ``AITHER_INTERNAL_SECRET`` or a per-host ``0600`` random
+    secret file. Fails closed (raises ``RuntimeError``) when no secret is
+    configured and ``create=False``.
+    """
+    secret = os.environ.get("AITHER_INTERNAL_SECRET", "").strip()
+    if secret:
+        return secret.encode("utf-8")
+
+    key_path = _hmac_key_file()
+    if os.path.lexists(key_path):
+        if os.path.islink(key_path):
+            raise RuntimeError(
+                f"Refusing symlinked pickle HMAC key file: {key_path}"
+            )
+        st = os.stat(key_path)
+        if not os.path.isfile(key_path):
+            raise RuntimeError(
+                f"Pickle HMAC key path is not a regular file: {key_path}"
+            )
+        if os.name != "nt" and (st.st_mode & 0o077) != 0:
+            raise RuntimeError(
+                f"Pickle HMAC key file {key_path} has insecure permissions "
+                f"({oct(st.st_mode & 0o777)}); expected 0600"
+            )
+        with open(key_path, "r", encoding="utf-8") as f:
+            file_secret = f.read().strip()
+        if len(file_secret) < 16:
+            raise RuntimeError(
+                f"Pickle HMAC key file {key_path} is empty or too short"
+            )
+        return file_secret.encode("utf-8")
+
+    if not create:
+        raise RuntimeError(
+            "Pickle HMAC secret is not configured: set AITHER_INTERNAL_SECRET "
+            f"or provision a 0600 key file at {key_path}"
+        )
+
+    import secrets as _secrets_mod
+
+    parent = os.path.dirname(os.path.abspath(key_path))
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    new_secret = _secrets_mod.token_hex(32)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(key_path, flags, 0o600)
+        try:
+            os.write(fd, (new_secret + "\n").encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if os.name != "nt":
+            os.chmod(key_path, 0o600)
+        return new_secret.encode("utf-8")
+    except FileExistsError:
+        return _pickle_hmac_key(create=False)
+
+
+def _compute_file_hmac(filepath: str, *, create_key: bool = False) -> str:
     """Compute HMAC-SHA256 of a file's contents."""
     import hashlib as _hashlib_mod
     import hmac as _hmac_mod
     with open(filepath, "rb") as f:
         data = f.read()
-    return _hmac_mod.new(_pickle_hmac_key(), data, _hashlib_mod.sha256).hexdigest()
+    return _hmac_mod.new(
+        _pickle_hmac_key(create=create_key), data, _hashlib_mod.sha256
+    ).hexdigest()
 
 
 def _verify_pickle_hmac(filepath: str) -> bool:
-    """Verify HMAC sidecar for a pickle file. Returns True if valid or legacy (no sidecar)."""
+    """Verify HMAC sidecar for a pickle file. Fails closed if key or sidecar is missing."""
     import hmac as _hmac_mod
     hmac_path = filepath + ".hmac"
     if not os.path.exists(hmac_path):
@@ -656,7 +725,7 @@ def _verify_pickle_hmac(filepath: str) -> bool:
     try:
         with open(hmac_path, "r", encoding="utf-8") as f:
             stored = f.read().strip()
-        computed = _compute_file_hmac(filepath)
+        computed = _compute_file_hmac(filepath, create_key=False)
         if not _hmac_mod.compare_digest(stored, computed):
             logger.error(f"[CodeGraph] HMAC mismatch for {filepath} — cache tampered, deleting")
             os.unlink(filepath)
@@ -671,7 +740,7 @@ def _verify_pickle_hmac(filepath: str) -> bool:
 def _write_pickle_hmac(filepath: str) -> None:
     """Write HMAC sidecar after saving a pickle file."""
     try:
-        hmac_val = _compute_file_hmac(filepath)
+        hmac_val = _compute_file_hmac(filepath, create_key=True)
         with open(filepath + ".hmac", "w", encoding="utf-8") as f:
             f.write(hmac_val)
     except Exception as e:
@@ -5541,7 +5610,7 @@ def _save_chunk_cache(cg: "CodeGraph", root_path: str):
             os.fsync(f.fileno())  # on disk before the swap, so a crash cannot expose it
         hmac_tmp = tmp + ".hmac"
         with open(hmac_tmp, "w", encoding="utf-8") as f:
-            f.write(_compute_file_hmac(tmp))
+            f.write(_compute_file_hmac(tmp, create_key=True))
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, cache_path)
