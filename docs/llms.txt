@@ -12,6 +12,8 @@ pip install awgraph
 
 ## In Claude Code
 
+- mcp: `awgraph mcp` (awsh)
+- command: `awgraph query` (awsh)
 - mcp: `awgraph mcp`
 
 ## Use it in 30 seconds
