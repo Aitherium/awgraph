@@ -3868,6 +3868,17 @@ class CodeGraph(BaseFacultyGraph):
             if new_count > 0 or _had_vectors:
                 self._index_space = dict(self._space_to_record)
 
+        # Persist to disk FIRST (offloaded to thread for 9P safety). The Qdrant
+        # fold below is the run's memory peak; when it was ahead of this save, a
+        # memcg OOM inside the fold (measured: 75,596 chunks, 12 GiB container)
+        # killed the process with the full run's vectors unsaved, so the next
+        # "incremental" pass started from zero again.
+        try:
+            sz = await self._save_embedding_cache(cached, cache_path)
+            logger.info(f"Saved {len(cached)} embeddings ({sz:.1f}MB)")
+        except Exception as e:
+            logger.warning(f"Failed to save embedding cache: {e}")
+
         # ── CodeIndex Qdrant fold (leak path #1) ──────────────────────────
         # Persist embeddings to Qdrant for cross-process semantic search.
         # Guarded behind AITHER_CODEGRAPH_QDRANT_PERSIST (default ON) — if
@@ -3875,13 +3886,6 @@ class CodeGraph(BaseFacultyGraph):
         flag_value = os.environ.get("AITHER_CODEGRAPH_QDRANT_PERSIST", "1").strip()
         if flag_value.lower() not in ("0", "false", "no"):
             await self._persist_to_qdrant(batch_size=batch_size)
-
-        # Persist to disk (offloaded to thread for 9P safety)
-        try:
-            sz = await self._save_embedding_cache(cached, cache_path)
-            logger.info(f"Saved {len(cached)} embeddings ({sz:.1f}MB)")
-        except Exception as e:
-            logger.warning(f"Failed to save embedding cache: {e}")
 
         stats = {
             "total": len(self.chunks),
@@ -3978,6 +3982,7 @@ class CodeGraph(BaseFacultyGraph):
         _offload = _plugins.offload()
         _loop = asyncio.get_running_loop()
         _persist_timeout = float(os.getenv("AITHER_CODEGRAPH_QDRANT_TIMEOUT", "20"))
+        _slice = _qdrant_fold_slice()
         for (tenant_id, workspace_id, user_id, agent_id), chunks in by_scope.items():
             try:
                 scope = IndexScope(
@@ -3986,18 +3991,27 @@ class CodeGraph(BaseFacultyGraph):
                     user_id=user_id,
                     agent_id=agent_id,
                 )
-                if _offload is not None:
-                    chunk_dicts = await _offload(self._build_qdrant_chunk_dicts, chunks)
-                else:
-                    chunk_dicts = await _loop.run_in_executor(
-                        None, self._build_qdrant_chunk_dicts, chunks,
-                    )
-                if chunk_dicts:
-                    upserted = await asyncio.wait_for(
-                        index.upsert_chunks(chunk_dicts, scope=scope),
-                        timeout=_persist_timeout,
-                    )
-                    total_upserted += upserted
+                # Build and upsert in bounded slices. Converting a whole scope at
+                # once turned every float32 row into a list of boxed Python
+                # floats (~25 KB per 768-dim vector): 75,596 chunks is ~1.9 GB
+                # of lists plus the JSON body built from them, which is what
+                # memcg-OOM-killed the 12 GiB container mid-fold. One slice is
+                # resident at a time; each slice gets its own timeout.
+                for _start in range(0, len(chunks), _slice):
+                    _part = chunks[_start:_start + _slice]
+                    if _offload is not None:
+                        chunk_dicts = await _offload(self._build_qdrant_chunk_dicts, _part)
+                    else:
+                        chunk_dicts = await _loop.run_in_executor(
+                            None, self._build_qdrant_chunk_dicts, _part,
+                        )
+                    if chunk_dicts:
+                        upserted = await asyncio.wait_for(
+                            index.upsert_chunks(chunk_dicts, scope=scope),
+                            timeout=_persist_timeout,
+                        )
+                        total_upserted += upserted
+                    del chunk_dicts, _part
             except asyncio.TimeoutError:
                 self._qdrant_persist_timeouts = getattr(
                     self, "_qdrant_persist_timeouts", 0) + 1
@@ -5433,6 +5447,24 @@ def get_codegraph(
                         logger.warning(f"[CodeGraph] Embedding cache load failed: {e}")
 
         return cg
+
+
+_QDRANT_FOLD_SLICE_DEFAULT = 2000
+
+
+def _qdrant_fold_slice() -> int:
+    """Chunks converted and upserted per Qdrant fold step.
+
+    ``AITHER_CODEGRAPH_QDRANT_SLICE`` overrides the default of 2,000. A value
+    that is not a positive integer falls back to the default rather than
+    disabling the bound: an unbounded fold is the failure this exists to stop.
+    """
+    raw = os.environ.get("AITHER_CODEGRAPH_QDRANT_SLICE", "").strip()
+    try:
+        value = int(raw) if raw else _QDRANT_FOLD_SLICE_DEFAULT
+    except ValueError:
+        return _QDRANT_FOLD_SLICE_DEFAULT
+    return value if value > 0 else _QDRANT_FOLD_SLICE_DEFAULT
 
 
 def _cache_root() -> str:

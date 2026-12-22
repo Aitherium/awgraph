@@ -40,6 +40,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the code-service lane embedded with another model; it reports the lane's model
   and the measured `dim`.
 
+## [1.4.22] - 2026-12-05
+
+### Fixed
+- The Qdrant fold converts and upserts in bounded slices (2,000 chunks;
+  `AITHER_CODEGRAPH_QDRANT_SLICE` overrides) instead of a whole scope at once.
+  A 75,596-chunk index held ~1.9 GB of boxed float lists at the fold's peak.
+- `embed_chunks` saves the embedding cache to disk BEFORE the Qdrant fold, so a
+  process killed inside the fold keeps the run's vectors and the next pass resumes.
+
 ## [1.4.21] - 2026-11-23
 
 ### Fixed
