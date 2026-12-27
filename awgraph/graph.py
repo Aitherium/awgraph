@@ -1883,6 +1883,8 @@ async def _discover(root: Path, exts, excludes) -> Tuple[List[Path], float]:
     _RGLOB_EXCLUDE_PARTS = frozenset({  # noqa: N806
         ".git", "__pycache__", "node_modules", ".venv", "venv",
         ".tox", ".mypy_cache", ".pytest_cache", ".ruff_cache",
+        ".aither", ".aitherium", ".aitheros", ".local", ".cache",
+        ".npm", ".cargo", ".rustup",
         "Worktrees", "worktrees", ".worktrees",
         "site-packages", "dist-packages",
         "runtime", "training-data", "test_artifacts",

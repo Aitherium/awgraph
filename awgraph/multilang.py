@@ -145,6 +145,8 @@ DEFAULT_EXCLUDE_DIRS: Tuple[str, ...] = (
     ".git", "__pycache__", "node_modules", ".venv", "venv", "site-packages",
     "dist", "build", ".next", ".turbo", ".pytest_cache", ".mypy_cache",
     ".ruff_cache", ".tox", ".worktrees",
+    ".aither", ".aitherium", ".aitheros", ".local", ".cache",
+    ".npm", ".cargo", ".rustup",
 )
 
 #: Extensions indexed when the caller names none. Python always; the rest only
