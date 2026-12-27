@@ -279,13 +279,13 @@ it; the agent reads that instead of the repository.
 and worth reading. Its recommended mode augments grep with graph context rather
 than replacing grep — a conclusion these measurements independently reach. Note
 its licence is PolyForm Noncommercial (source-available, commercial use
-forbidden), where awgraph is Apache 2.0. Its published figures measure SWE-bench
+forbidden), where awgraph is MIT + NO CLAUDE License (MITNC-1.0, `LicenseRef-MITNC-1.0`). Its published figures measure SWE-bench
 task resolution; the numbers above measure retrieval recall. Those are different
 axes and should not be compared directly.
 
 ## Licence
 
-Apache 2.0.
+MIT + NO CLAUDE License (MITNC-1.0) (`LicenseRef-MITNC-1.0`). See `LICENSE`.
 
 ---
 
