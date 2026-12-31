@@ -24,10 +24,7 @@ Usage:
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
-import json
-import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -192,8 +189,13 @@ class CodeGraphRegistry:
                     f"of {_MAX_ROOTS_PER_TENANT} roots"
                 )
 
-        # Return existing instance if already registered
+        # Return existing instance if already registered — enforcing tenant ownership.
         if norm in self._instances:
+            owner = self._owners.get(norm, PLATFORM_TENANT)
+            if tenant_id != PLATFORM_TENANT and owner != tenant_id:
+                raise PermissionError(
+                    f"Root '{norm}' is owned by another tenant; refusing access for '{tenant_id}'"
+                )
             if label and label not in self._labels:
                 self._labels[label] = norm
             return self._instances[norm]
@@ -452,7 +454,7 @@ class CodeGraphRegistry:
         """Load external roots from config/codegraph.yaml."""
         try:
             import yaml
-            if not _CONFIG_PATH.exists():
+            if _CONFIG_PATH is None or not _CONFIG_PATH.exists():
                 return
             with open(_CONFIG_PATH, "r", encoding="utf-8") as f:
                 config = yaml.safe_load(f) or {}
@@ -541,16 +543,18 @@ class CodeGraphRegistry:
     async def index_all_roots(self, force: bool = False):
         """Index all registered roots (called on Genesis startup).
 
-        Runs indexing in background tasks for each root.
-        Only indexes roots that have auto_index=True or force=True.
+        Runs indexing for each registered root that has not yet been indexed
+        (or all roots when ``force=True``).
         """
         tasks = []
-        for norm, cg in self._instances.items():
+        for norm, cg in list(self._instances.items()):
             if cg is None:
                 continue
             try:
-                if hasattr(cg, 'index') and callable(cg.index):
-                    chunks_before = len(getattr(cg, 'chunks', {}))
+                can_async = callable(getattr(cg, "index_codebase", None))
+                can_sync = callable(getattr(cg, "index", None))
+                if can_async or can_sync:
+                    chunks_before = len(getattr(cg, "chunks", {}))
                     if force or chunks_before == 0:
                         tasks.append((norm, cg))
             except Exception as e:
@@ -564,11 +568,14 @@ class CodeGraphRegistry:
         for norm, cg in tasks:
             try:
                 label = next(
-                    (l for l, p in self._labels.items() if p == norm),
+                    (lbl for lbl, p in self._labels.items() if p == norm),
                     norm,
                 )
-                cg.index()
-                chunks = len(getattr(cg, 'chunks', {}))
+                if callable(getattr(cg, "index_codebase", None)):
+                    await cg.index_codebase(norm)
+                else:
+                    cg.index()
+                chunks = len(getattr(cg, "chunks", {}))
                 logger.info(f"  ✓ {label}: {chunks} chunks indexed")
             except Exception as e:
                 logger.warning(f"  ✗ Index failed for {norm}: {e}")
@@ -598,15 +605,16 @@ class CodeGraphRegistry:
         for lbl, path in self._labels.items():
             path_to_label.setdefault(path, lbl)
 
-        for norm, cg in self._instances.items():
+        for norm, cg in list(self._instances.items()):
             if cg is None:
                 continue
 
             label = path_to_label.get(norm, Path(norm).name)
             subprojects.append(label)
 
-            chunks = getattr(cg, 'chunks', {})
-            by_file = getattr(cg, 'by_file', {})
+            chunks = dict(getattr(cg, "chunks", {}) or {})
+            by_file = dict(getattr(cg, "by_file", {}) or {})
+            by_name = dict(getattr(cg, "by_name", {}) or {})
 
             # Add file-level nodes
             for file_path, chunk_ids in by_file.items():
@@ -619,7 +627,7 @@ class CodeGraphRegistry:
                 total_lines = 0
                 func_count = 0
                 class_count = 0
-                for cid in chunk_ids:
+                for cid in list(chunk_ids):
                     chunk = chunks.get(cid)
                     if not chunk:
                         continue
@@ -670,7 +678,6 @@ class CodeGraphRegistry:
                     # Call edges
                     calls = getattr(chunk, 'calls', []) or []
                     for called_name in calls:
-                        by_name = getattr(cg, 'by_name', {})
                         called_ids = by_name.get(called_name, [])
                         for target_cid in called_ids:
                             target_id = f"{label}:{target_cid}"
@@ -687,7 +694,7 @@ class CodeGraphRegistry:
                     for imp in imports:
                         # Try to resolve import to a file in this root
                         imp_parts = imp.replace(".", "/")
-                        for fp in by_file.keys():
+                        for fp in by_file:
                             if imp_parts in fp or fp.endswith(f"{imp_parts}.py"):
                                 target_file_id = f"{label}:{fp}"
                                 if src_file_id != target_file_id:
@@ -716,11 +723,11 @@ class CodeGraphRegistry:
         for lbl, path in self._labels.items():
             path_to_label.setdefault(path, lbl)
 
-        for norm, cg in self._instances.items():
+        for norm, cg in list(self._instances.items()):
             if cg is None:
                 continue
             label = path_to_label.get(norm, Path(norm).name)
-            chunks = getattr(cg, 'chunks', {})
+            chunks = dict(getattr(cg, "chunks", {}) or {})
 
             for cid, chunk in chunks.items():
                 ct = getattr(chunk, 'chunk_type', None)

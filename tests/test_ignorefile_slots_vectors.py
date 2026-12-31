@@ -13,10 +13,13 @@ import pickle
 import sys
 from pathlib import Path
 
+import pytest
+
 from awgraph import _admit, ignorefile
 from awgraph import graph as G  # noqa: N812
 
 REPO = Path(__file__).resolve().parents[4]
+_IN_MONOREPO = (REPO / "AitherOS").is_dir() and (REPO / ".awgraphignore").is_file()
 
 
 # -- .awgraphignore -----------------------------------------------------------
@@ -48,6 +51,7 @@ def test_discovery_honours_the_roots_awgraphignore(tmp_path):
     assert rels == ["src/a.py"]
 
 
+@pytest.mark.skipif(not _IN_MONOREPO, reason="monorepo-only root .awgraphignore check")
 def test_the_repos_own_excludes_are_pinned():
     rules = ignorefile.load(REPO)
     assert rules, "the repository root must carry a .awgraphignore"
