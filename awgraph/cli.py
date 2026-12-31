@@ -105,7 +105,8 @@ async def cmd_index(args: argparse.Namespace) -> int:
 
     from awgraph.graph import _get_data_path, _save_chunk_cache
 
-    root = os.path.abspath(args.path)
+    target = getattr(args, "path_opt", None) or args.path
+    root = os.path.abspath(target)
     if not os.path.isdir(root):
         return _fail("not a directory: " + root)
 
@@ -457,6 +458,80 @@ async def cmd_selftest(_args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+async def _ensure_symbol_store(root: str, raw_path: str) -> Optional[str]:
+    """Ensure the sidecar symbol store exists and is fresh for ``root``."""
+    from awgraph import symbols as symstore
+    from awgraph.graph import _get_data_path
+
+    chunk_cache = _get_data_path(root, "codegraph_chunks.pkl")
+    side = symstore.store_path(root)
+    if symstore.is_fresh(side, chunk_cache):
+        return side
+    graph, ok = await _open_graph(root, build=False, hydrate=False)
+    if not ok:
+        return None
+    if os.path.exists(chunk_cache):
+        symstore.build(graph.chunks.values(), side, derived_from=chunk_cache)
+        return side
+    return None
+
+
+async def cmd_symbols(args: argparse.Namespace) -> int:
+    from awgraph import symbols as symstore
+
+    root = os.path.abspath(args.path)
+    side = await _ensure_symbol_store(root, args.path)
+    if side is None:
+        return _fail("no index for " + root + " — run: awgraph index " + args.path)
+    rows = symstore.list_symbols(
+        side,
+        pattern=getattr(args, "pattern", "") or "",
+        kind=getattr(args, "kind", "") or "",
+        root=root,
+        limit=getattr(args, "limit", 100),
+    )
+    return _print_rows(rows, args.json)
+
+
+async def cmd_impact(args: argparse.Namespace) -> int:
+    from awgraph import symbols as symstore
+
+    root = os.path.abspath(args.path)
+    side = await _ensure_symbol_store(root, args.path)
+    if side is None:
+        return _fail("no index for " + root + " — run: awgraph index " + args.path)
+    report = symstore.impact(
+        side,
+        args.symbol,
+        root=root,
+        max_depth=getattr(args, "depth", 3),
+        limit=getattr(args, "limit", 200),
+    )
+    if report is None:
+        print("no symbol named " + repr(args.symbol) + " in the index")
+        return EXIT_EMPTY
+    if args.json:
+        print(json.dumps(report, indent=2))
+        return EXIT_OK
+    print(
+        "impact for {0}: {1} direct, {2} transitive across {3} file(s) (max depth {4})".format(
+            report["symbol"],
+            report["direct_count"],
+            report["transitive_count"],
+            len(report["affected_files"]),
+            report["max_depth"],
+        )
+    )
+    for group_label, items in (("direct", report["direct"]), ("transitive", report["transitive"])):
+        for r in items:
+            loc = (r["path"] + ":" + str(r["line"])) if r["path"] else "(external)"
+            print(f"  [d={r['depth']} {group_label}] {loc}  {r['name']}  (via {r['via']})")
+    if report["truncated"]:
+        print("awgraph: impact results truncated (see --limit / MAX_STORED_EDGES)",
+              file=sys.stderr)
+    return EXIT_OK
+
+
 def _add_common(p: argparse.ArgumentParser) -> None:
     p.add_argument("--path", default=".", help="repository root (default: .)")
     p.add_argument("--json", action="store_true", help="machine-readable output")
@@ -475,6 +550,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_index = sub.add_parser("index",
                              help="parse a repository and persist its index")
     p_index.add_argument("path", nargs="?", default=".")
+    p_index.add_argument("--path", dest="path_opt", default=None,
+                         help="repository root (alias for positional path)")
     p_index.set_defaults(func=cmd_index)
 
     p_query = sub.add_parser("query", help="ask the index a question in English")
@@ -503,6 +580,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_calls.add_argument("symbol")
     _add_common(p_calls)
     p_calls.set_defaults(func=lambda a: _edges(a, "calls"))
+
+    p_symbols = sub.add_parser("symbols", help="list indexed symbols (optionally filtered)")
+    p_symbols.add_argument("pattern", nargs="?", default="",
+                           help="optional case-insensitive substring on name or path")
+    p_symbols.add_argument("--kind", default="", help="filter by symbol kind (function, class, method)")
+    p_symbols.add_argument("--limit", type=int, default=100, help="max symbols to return")
+    _add_common(p_symbols)
+    p_symbols.set_defaults(func=cmd_symbols)
+
+    p_impact = sub.add_parser("impact", help="transitive caller blast radius for a symbol")
+    p_impact.add_argument("symbol")
+    p_impact.add_argument("--depth", type=int, default=3, help="max transitive hops (default: 3)")
+    p_impact.add_argument("--limit", type=int, default=200, help="max affected callers to return")
+    _add_common(p_impact)
+    p_impact.set_defaults(func=cmd_impact)
 
     p_stats = sub.add_parser("stats", help="what is in the index")
     _add_common(p_stats)

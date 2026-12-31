@@ -5,12 +5,16 @@ Provides CRUD operations, full-text search, embedding storage, and file mtime
 tracking for the code graph data structure.
 """
 
+from __future__ import annotations
+
 import json
 import sqlite3
 import struct
-from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+
+if TYPE_CHECKING:
+    from awgraph.graph import CodeChunk
 
 __all__ = ["CodeGraphStore"]
 
@@ -62,6 +66,8 @@ class CodeGraphStore:
             self._conn.execute("PRAGMA cache_size=16000")
             # Foreign key constraints
             self._conn.execute("PRAGMA foreign_keys=ON")
+            # Ensure INSERT OR REPLACE fires AFTER DELETE FTS5 sync triggers
+            self._conn.execute("PRAGMA recursive_triggers=ON")
         return self._conn
 
     def _init_db(self):
@@ -125,7 +131,7 @@ class CodeGraphStore:
                 )
             """)
 
-            # Triggers to keep FTS5 in sync with chunks table
+            # Triggers to keep external-content FTS5 in sync with chunks table
             self.conn.execute("""
                 CREATE TRIGGER IF NOT EXISTS chunks_fts_insert AFTER INSERT ON chunks BEGIN
                     INSERT INTO chunks_fts(rowid, name, signature, docstring, body_preview)
@@ -134,12 +140,14 @@ class CodeGraphStore:
             """)
             self.conn.execute("""
                 CREATE TRIGGER IF NOT EXISTS chunks_fts_delete AFTER DELETE ON chunks BEGIN
-                    DELETE FROM chunks_fts WHERE rowid = old.rowid;
+                    INSERT INTO chunks_fts(chunks_fts, rowid, name, signature, docstring, body_preview)
+                    VALUES ('delete', old.rowid, old.name, old.signature, old.docstring, old.body_preview);
                 END
             """)
             self.conn.execute("""
                 CREATE TRIGGER IF NOT EXISTS chunks_fts_update AFTER UPDATE ON chunks BEGIN
-                    DELETE FROM chunks_fts WHERE rowid = old.rowid;
+                    INSERT INTO chunks_fts(chunks_fts, rowid, name, signature, docstring, body_preview)
+                    VALUES ('delete', old.rowid, old.name, old.signature, old.docstring, old.body_preview);
                     INSERT INTO chunks_fts(rowid, name, signature, docstring, body_preview)
                     VALUES (new.rowid, new.name, new.signature, new.docstring, new.body_preview);
                 END
@@ -177,7 +185,7 @@ class CodeGraphStore:
         """Convert a database row to CodeChunk dataclass."""
         # Lazy import to avoid circular deps
         try:
-            from awgraph.graph import CodeChunk, ChunkType
+            from awgraph.graph import ChunkType, CodeChunk
         except ImportError:
             # The nested `lib.faculties.CodeGraph` fallback that used to sit here
             # was unreachable by construction: `awgraph.graph` is a sibling module
@@ -435,14 +443,29 @@ class CodeGraphStore:
         Returns:
             List of (chunk_id, rank) tuples, sorted by relevance (best first)
         """
-        rows = self.conn.execute("""
+        q = (query or "").strip()
+        if not q or limit <= 0:
+            return []
+        sql = """
             SELECT chunks.id, chunks_fts.rank
             FROM chunks_fts
             JOIN chunks ON chunks_fts.rowid = chunks.rowid
             WHERE chunks_fts MATCH ?
             ORDER BY chunks_fts.rank
             LIMIT ?
-        """, (query, limit)).fetchall()
+        """
+        try:
+            rows = self.conn.execute(sql, (q, limit)).fetchall()
+        except sqlite3.OperationalError:
+            # Queries with hyphens, dots, or stray quotes fail raw FTS5 grammar;
+            # retry with each whitespace token safely quoted as a literal term.
+            safe_terms = ['"' + tok.replace('"', '""') + '"' for tok in q.split() if tok]
+            if not safe_terms:
+                return []
+            try:
+                rows = self.conn.execute(sql, (" ".join(safe_terms), limit)).fetchall()
+            except sqlite3.OperationalError:
+                return []
         return [(row["id"], row["rank"]) for row in rows]
 
     def bulk_put(self, chunks: List) -> None:

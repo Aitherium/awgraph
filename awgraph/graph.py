@@ -2058,7 +2058,7 @@ class CodeGraph(BaseFacultyGraph):
         results: List[FileGraph] = []
         pool_type = "thread" if _in_docker else "process"
         if os.environ.get("AWGRAPH_PARSE_POOL") in ("thread", "process"):
-            pool_type = os.environ["AWGRAPH_PARSE_POOL"]
+            pool_type = os.environ.get("AWGRAPH_PARSE_POOL") or pool_type
 
         if pool_type == "process":
             try:
@@ -2110,12 +2110,6 @@ class CodeGraph(BaseFacultyGraph):
 
                     # Yield to event loop to prevent timeouts
                     await asyncio.sleep(0.05)
-                for i, coro in enumerate(asyncio.as_completed(tasks)):
-                    result = await coro
-                    results.append(result)
-                    if on_progress and (i + 1) % 50 == 0:
-                        progress = 0.15 + 0.6 * (i + 1) / len(files)
-                        on_progress(progress, f"Parsed {i+1}/{len(files)}")
 
         self.parsing_ms = (time.perf_counter() - parse_start) * 1000
 

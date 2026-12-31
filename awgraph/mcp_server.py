@@ -63,8 +63,13 @@ def _rel(path: str, root: str) -> str:
         return path
 
 
-async def _open(root: str, build: bool):
-    from awgraph.graph import CodeGraph, _load_chunk_cache, _save_chunk_cache
+async def _open(root: str, build: bool, hydrate: bool = True):
+    from awgraph.graph import (
+        CodeGraph,
+        _hydrate_embeddings,
+        _load_chunk_cache,
+        _save_chunk_cache,
+    )
 
     graph = CodeGraph(root_path=root, auto_index=False)
     if build:
@@ -72,6 +77,8 @@ async def _open(root: str, build: bool):
         _save_chunk_cache(graph, root)
         return graph, True
     loaded = _load_chunk_cache(graph, root)
+    if loaded and graph.chunks and hydrate:
+        _hydrate_embeddings(graph)
     return graph, bool(loaded and graph.chunks)
 
 
@@ -121,7 +128,7 @@ async def resolve_edges(symbol: str, path: str, edge: str) -> str:
     direction = "callers" if edge == "called_by" else "calls"
 
     if not symstore.is_fresh(side, chunk_cache):
-        graph, ok = await _open(root, build=False)
+        graph, ok = await _open(root, build=False, hydrate=False)
         if not ok:
             return _no_index(root)
         if os.path.exists(chunk_cache):
@@ -157,6 +164,55 @@ async def resolve_edges(symbol: str, path: str, edge: str) -> str:
                  "not stored. Treat this as a fan-out too large to enumerate, "
                  "not as the complete list.")
     return text
+
+
+async def _ensure_sidecar(root: str) -> str | None:
+    from awgraph import symbols as symstore
+    from awgraph.graph import _get_data_path
+
+    chunk_cache = _get_data_path(root, "codegraph_chunks.pkl")
+    side = symstore.store_path(root)
+    if symstore.is_fresh(side, chunk_cache):
+        return side
+    graph, ok = await _open(root, build=False, hydrate=False)
+    if not ok:
+        return None
+    if os.path.exists(chunk_cache):
+        symstore.build(graph.chunks.values(), side, derived_from=chunk_cache)
+        return side
+    return None
+
+
+async def resolve_impact(symbol: str, path: str, max_depth: int = 3, limit: int = 100) -> str:
+    """Transitive caller blast-radius answer from the sidecar store."""
+    from awgraph import symbols as symstore
+
+    root = os.path.abspath(path)
+    side = await _ensure_sidecar(root)
+    if side is None:
+        return _no_index(root)
+    report = symstore.impact(side, symbol, root=root, max_depth=max_depth, limit=limit)
+    if report is None:
+        return (f"No symbol named {symbol!r} in the index. It may be defined "
+                "outside this repository, or the index may predate it.")
+    return json.dumps(report)
+
+
+async def resolve_symbols(
+    path: str, pattern: str = "", kind: str = "", limit: int = 100
+) -> str:
+    """List/filter indexed symbols from the sidecar store."""
+    from awgraph import symbols as symstore
+
+    root = os.path.abspath(path)
+    side = await _ensure_sidecar(root)
+    if side is None:
+        return _no_index(root)
+    rows = symstore.list_symbols(side, pattern=pattern, kind=kind, root=root, limit=limit)
+    if not rows:
+        return ("No matches. The index exists, so this is a real negative answer "
+                "rather than a missing index.")
+    return "\n".join(json.dumps(r) for r in rows)
 
 
 def _edges_from_graph(graph, symbol: str, edge: str, root: str) -> str:
@@ -225,8 +281,8 @@ def build_server():
     server = MCPServer(
         name="awgraph",
         instructions=(
-            "Structural code search over a Python repository. Call code_index "
-            "once per repo, then code_search / code_callers / code_calls. "
+            "Structural code search over a repository. Call code_index once per repo, "
+            "then code_search / code_callers / code_calls / code_impact / code_symbols. "
             "Results are symbols with file and line, not file text."),
     )
 
@@ -268,28 +324,41 @@ def build_server():
         description=("Find code by MEANING as well as keyword. Returns symbols "
                      "with file, line, signature, calls and callers."),
     )
-    async def code_search(query: str, path: str, limit: int = 10) -> str:
+    async def code_search(query: str, path: str, limit: int = 10, hints: str = "") -> str:
         """Search the index.
 
         Args:
             query: Natural language description or a symbol name.
             path: Repository root that was indexed.
             limit: Maximum results.
+            hints: Optional comma-separated scoping terms (paths, symbols).
         """
         root = os.path.abspath(path)
+        lim = max(1, min(int(limit), 100))
+        text = query
+        if hints:
+            extra = " ".join(h.strip() for h in hints.split(",") if h.strip())
+            if extra:
+                text = f"{text} {extra}"
         import asyncio  # noqa: PLC0415
 
         from awgraph import shared  # noqa: PLC0415
+        from awgraph.cli import query_lane_available  # noqa: PLC0415
+        from awgraph.space import EmbeddingSpaceMismatch  # noqa: PLC0415
 
-        rows = await asyncio.to_thread(shared.query, root, query, limit)
+        rows = await asyncio.to_thread(shared.query, root, text, lim)
         if isinstance(rows, shared.Deferred):
             return format_deferred(rows.reason)
         if rows is not None:
             return format_shared_rows(rows)
-        graph, ok = await _open(root, build=False)
+        graph, ok = await _open(root, build=False, hydrate=query_lane_available())
         if not ok:
             return _no_index(root)
-        return _fmt(await graph.hybrid_query(query, max_results=limit), root)
+        try:
+            hits = await graph.hybrid_query(text, max_results=lim)
+        except EmbeddingSpaceMismatch as exc:
+            return f"Search refused (embedding space mismatch): {exc}"
+        return _fmt(hits, root)
 
     async def _edges(symbol: str, path: str, edge: str) -> str:
         return await resolve_edges(symbol, path, edge)
@@ -315,6 +384,38 @@ def build_server():
         return await _edges(symbol, path, "calls")
 
     @server.tool(
+        name="code_impact",
+        description="Transitive caller blast radius for a symbol (direct + multi-hop callers and affected files).",
+    )
+    async def code_impact(symbol: str, path: str, max_depth: int = 3, limit: int = 100) -> str:
+        """Compute transitive callers and affected files for a symbol.
+
+        Args:
+            symbol: Function, method or class name.
+            path: Repository root that was indexed.
+            max_depth: Maximum transitive hops (1..10, default 3).
+            limit: Maximum affected symbols to return.
+        """
+        return await resolve_impact(symbol, path, max_depth=max_depth, limit=limit)
+
+    @server.tool(
+        name="code_symbols",
+        description="List indexed symbols from the fast sidecar store, optionally filtered by substring or kind.",
+    )
+    async def code_symbols(
+        path: str, pattern: str = "", kind: str = "", limit: int = 100
+    ) -> str:
+        """List indexed symbols.
+
+        Args:
+            path: Repository root that was indexed.
+            pattern: Optional case-insensitive substring on symbol name or file path.
+            kind: Optional symbol kind filter (function, class, method).
+            limit: Maximum symbols to return.
+        """
+        return await resolve_symbols(path, pattern=pattern, kind=kind, limit=limit)
+
+    @server.tool(
         name="code_stats",
         description=("What is in the index, including embedding coverage — "
                      "0% means search is keyword-only."),
@@ -326,7 +427,7 @@ def build_server():
             path: Repository root that was indexed.
         """
         root = os.path.abspath(path)
-        graph, ok = await _open(root, build=False)
+        graph, ok = await _open(root, build=False, hydrate=True)
         if not ok:
             return _no_index(root)
         total = len(graph.chunks)

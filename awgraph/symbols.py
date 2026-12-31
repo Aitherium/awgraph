@@ -32,6 +32,7 @@ import json
 import os
 import sqlite3
 from typing import Any, Dict, Iterable, List, Optional, Tuple
+from urllib.parse import quote as _uri_quote
 
 from awgraph import jscalls
 from awgraph.logging import get_logger
@@ -117,13 +118,18 @@ def _read_meta(conn: sqlite3.Connection) -> Dict[str, str]:
     return {str(k): str(v) for k, v in rows}
 
 
+def _ro_uri(path: str) -> str:
+    """Percent-encoded read-only SQLite file URI so paths with `?` or `#` still open."""
+    return "file:{0}?mode=ro".format(_uri_quote(os.path.abspath(path), safe="/:\\"))
+
+
 def is_fresh(path: str, derived_from: str) -> bool:
     """True when ``path`` is a usable store built from the current source."""
     if not os.path.exists(path):
         return False
     want = source_stamp(derived_from) if derived_from else ""
     try:
-        conn = sqlite3.connect("file:{0}?mode=ro".format(path), uri=True)
+        conn = sqlite3.connect(_ro_uri(path), uri=True)
     except sqlite3.Error:
         return False
     try:
@@ -272,7 +278,7 @@ def build(chunks: Iterable[Any], path: str, derived_from: str = "") -> Dict[str,
     finally:
         conn.close()
 
-    if os.path.exists(path):
+    if os.name == "nt" and os.path.exists(path):
         try:
             os.unlink(path)
         except OSError as exc:
@@ -337,7 +343,7 @@ def lookup(
     """
     if not os.path.exists(path):
         return None
-    conn = sqlite3.connect("file:{0}?mode=ro".format(path), uri=True)
+    conn = sqlite3.connect(_ro_uri(path), uri=True)
     conn.row_factory = sqlite3.Row
     try:
         matches = conn.execute(
@@ -393,12 +399,168 @@ def lookup(
         conn.close()
 
 
+def list_symbols(
+    path: str,
+    pattern: str = "",
+    kind: str = "",
+    root: str = "",
+    limit: int = 100,
+) -> List[Dict[str, Any]]:
+    """List symbols from the sidecar, optionally filtered by substring and kind."""
+    if not os.path.exists(path) or limit <= 0:
+        return []
+    conn = sqlite3.connect(_ro_uri(path), uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        where: List[str] = []
+        params: List[Any] = []
+        if pattern:
+            escaped = (
+                pattern.lower()
+                .replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
+            )
+            where.append("(lower(name) LIKE ? ESCAPE '\\' OR lower(path) LIKE ? ESCAPE '\\')")
+            pat = f"%{escaped}%"
+            params.extend([pat, pat])
+        if kind:
+            where.append("lower(kind) = ?")
+            params.append(kind.lower())
+        sql = "SELECT * FROM symbols"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY called_by_n DESC, name ASC LIMIT ?"
+        params.append(int(limit))
+        rows = conn.execute(sql, params).fetchall()
+        out = []
+        for row in rows:
+            item = _row_to_dict(row, root)
+            item["callers"] = int(row["called_by_n"] or 0)
+            item["calls"] = int(row["calls_n"] or 0)
+            out.append(item)
+        return out
+    finally:
+        conn.close()
+
+
+def impact(
+    path: str,
+    symbol: str,
+    root: str = "",
+    max_depth: int = 3,
+    limit: int = 200,
+) -> Optional[Dict[str, Any]]:
+    """Transitive caller blast radius for ``symbol`` up to ``max_depth`` hops.
+
+    Returns ``None`` when ``symbol`` is unknown to the store, else a dict with
+    ``symbol``, ``depth``, ``direct``, ``transitive``, ``affected_files``, and
+    ``truncated`` (True when the cap was hit or any visited node hit
+    ``MAX_STORED_EDGES``).
+    """
+    if not os.path.exists(path):
+        return None
+    max_depth = max(1, min(int(max_depth), 10))
+    limit = max(1, min(int(limit), 1000))
+    conn = sqlite3.connect(_ro_uri(path), uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        seeds = conn.execute(
+            "SELECT * FROM symbols WHERE name = ?", (symbol,)
+        ).fetchall()
+        if not seeds:
+            seeds = conn.execute(
+                "SELECT * FROM symbols WHERE short = ?", (symbol,)
+            ).fetchall()
+        if not seeds:
+            return None
+
+        seed_names = {row["name"] for row in seeds}
+        visited = set(seed_names)
+        frontier: List[Tuple[sqlite3.Row, int]] = [(row, 0) for row in seeds]
+        direct: List[Dict[str, Any]] = []
+        transitive: List[Dict[str, Any]] = []
+        affected_files: set = set()
+        truncated = False
+
+        while frontier:
+            row, depth = frontier.pop(0)
+            if depth >= max_depth:
+                continue
+            if int(row["called_by_n"] or 0) > MAX_STORED_EDGES:
+                truncated = True
+            caller_names = [
+                nm for nm in json.loads(row["called_by"] or "[]")
+                if nm not in visited
+            ]
+            if not caller_names:
+                continue
+            found: Dict[str, sqlite3.Row] = {}
+            for start in range(0, len(caller_names), 400):
+                batch = caller_names[start:start + 400]
+                marks = ",".join("?" for _ in batch)
+                for crow in conn.execute(
+                    "SELECT * FROM symbols WHERE name IN ({0})".format(marks), batch
+                ):
+                    found.setdefault(crow["name"], crow)
+            for nm in caller_names:
+                if nm in visited:
+                    continue
+                if len(direct) + len(transitive) >= limit:
+                    truncated = True
+                    break
+                visited.add(nm)
+                crow = found.get(nm)
+                if crow is not None:
+                    entry = _row_to_dict(crow, root)
+                    entry["depth"] = depth + 1
+                    entry["via"] = row["name"]
+                    if entry["path"]:
+                        affected_files.add(entry["path"])
+                    if depth == 0:
+                        direct.append(entry)
+                    else:
+                        transitive.append(entry)
+                    if depth + 1 < max_depth:
+                        frontier.append((crow, depth + 1))
+                else:
+                    entry = {
+                        "name": nm,
+                        "type": "external",
+                        "path": "",
+                        "line": 0,
+                        "signature": "",
+                        "depth": depth + 1,
+                        "via": row["name"],
+                    }
+                    if depth == 0:
+                        direct.append(entry)
+                    else:
+                        transitive.append(entry)
+            if truncated and len(direct) + len(transitive) >= limit:
+                break
+
+        return {
+            "symbol": symbol,
+            "max_depth": max_depth,
+            "direct_count": len(direct),
+            "transitive_count": len(transitive),
+            "total_affected": len(direct) + len(transitive),
+            "affected_files": sorted(affected_files),
+            "direct": direct,
+            "transitive": transitive,
+            "truncated": truncated,
+        }
+    finally:
+        conn.close()
+
+
 def summary(path: str) -> Dict[str, str]:
     """Metadata for a store, or ``{}`` when it is absent or unreadable."""
     if not os.path.exists(path):
         return {}
     try:
-        conn = sqlite3.connect("file:{0}?mode=ro".format(path), uri=True)
+        conn = sqlite3.connect(_ro_uri(path), uri=True)
     except sqlite3.Error:
         return {}
     try:

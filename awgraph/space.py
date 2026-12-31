@@ -225,9 +225,10 @@ def write_record(cache_path: str, space: Mapping[str, Any]) -> bool:
             "written_at": time.time(),
         }
         path = record_path(cache_path)
-        with open(path + ".tmp", "w", encoding="utf-8") as fh:
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(body, fh)
-        os.replace(path + ".tmp", path)
+        os.replace(tmp, path)
         return True
     except (OSError, TypeError, ValueError):
         return False
